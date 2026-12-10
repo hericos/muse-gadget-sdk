@@ -41,6 +41,9 @@
 
 #include "muse_link.h"
 #include "muse_wifi.h"
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#include "muse_review.h"
+#endif
 
 static const char *TAG = "muse_chat_link";
 
@@ -51,6 +54,9 @@ static const char *TAG = "muse_chat_link";
 #define ROW_MAX 12288                   /* maximum subscription line gathered across frames */
 #define TEXT_MAX 1024                   /* reply text kept for the captions */
 #define EV_TEXT 72
+/* A reply frame bigger than this board's session buffers: the session
+ * reconnects, and the reply is in the Muse app. */
+#define TOO_LONG "REPLY TOO LONG: SEE MUSE APP"
 #define SEND_WAIT_MS 200               /* the press queues the pre-roll all at once */
 #define SETTLE_US 3000000               /* quiet after a reply before the turn ends */
 #define REPLY_TIMEOUT_US 60000000
@@ -99,6 +105,7 @@ static unsigned s_pending_count;
 static uint64_t s_last_seq;
 static bool s_early_evicted, s_skipped_big;
 static char s_note_id[80], s_parent_id[80]; /* ACK IDs shared under s_rx_lock */
+static muse_chat_rejected_t s_rejected;   /* under s_rx_lock */
 
 /* Voice task only. */
 static struct {
@@ -114,6 +121,9 @@ static struct {
     char error[EV_TEXT];                /* why the turn failed, repeated at the release */
     char text[TEXT_MAX];
     char shown[EV_TEXT];
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    uint32_t review;                    /* this turn's identity for reply review */
+#endif
 } s_turn;
 
 /* ---- Subscription rows, read in place ---- */
@@ -339,8 +349,16 @@ static bool related(const row_t *row)
     if (!strcmp(row->event, "message.user")) {
         return !s_note_id[0] || !strcmp(row->msg, s_note_id) || !strcmp(row->msg, s_parent_id);
     }
-    return !s_note_id[0] || !row->reply_to[0]
-        || !strcmp(row->reply_to, s_note_id) || !strcmp(row->reply_to, s_parent_id);
+    if (muse_chat_is_rejected(&s_rejected, row->msg)) return false;
+    if (!s_note_id[0]) return true;
+    if (!row->reply_to[0]) {
+        /* After overflow, parentless events must match a correlated delta. */
+        return !s_rejected.overflow || (!strcmp(row->msg, s_delta.msg) && s_delta.reply_to[0]
+            && (!strcmp(s_delta.reply_to, s_note_id) || !strcmp(s_delta.reply_to, s_parent_id)));
+    }
+    if (!strcmp(row->reply_to, s_note_id) || !strcmp(row->reply_to, s_parent_id)) return true;
+    muse_chat_reject(&s_rejected, row->msg);
+    return false;
 }
 
 /* Append whole UTF-8 characters even when the caption is already nearly full. */
@@ -462,6 +480,7 @@ static void rx_clear(rx_t *rx)
         s_last_seq = 0;
         s_early_evicted = false;
         s_note_id[0] = s_parent_id[0] = 0;
+        memset(&s_rejected, 0, sizeof(s_rejected));
         memset(&s_delta, 0, sizeof(s_delta));
     }
 }
@@ -582,7 +601,8 @@ static void on_ack(void)
     rx_t *rx = &s_rx[RX_NOTE];
     if (rx->status != 200 || rx->overflow) {
         ESP_LOGW(TAG, "chat/stream: %d", rx->status);
-        fail(rx->status < 0 ? "LOST CONNECTION TO MUSE" : "MUSE DIDN'T TAKE IT");
+        fail(rx->status == MUSE_LINK_REQ_TOO_LARGE ? TOO_LONG
+             : rx->status < 0 ? "LOST CONNECTION TO MUSE" : "MUSE DIDN'T TAKE IT");
         return;
     }
     cJSON *root = cJSON_Parse(rx->body);
@@ -651,6 +671,9 @@ static void on_row(row_t *r)
         strlcpy(s_turn.seen[s_turn.seen_count++], r->msg, sizeof(s_turn.seen[0]));
         if (s_turn.text[0]) text_append(s_turn.text, sizeof(s_turn.text), " ");
         text_append(s_turn.text, sizeof(s_turn.text), r->text);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        muse_review_store(s_turn.review, r->text);
+#endif
         ESP_LOGI(TAG, "reply after %.2fs: %.80s", (esp_timer_get_time() - s_turn.t_end) / 1e6, r->text);
         if (!s_turn.replied) {
             s_turn.t_show = esp_timer_get_time();
@@ -665,6 +688,7 @@ static void subscription_error(int status)
 {
     if (status == 403) fail("MUSE REPLY ACCESS DENIED (403)");
     else if (status == 401) fail("MUSE REPLY AUTH REQUIRED (401)");
+    else if (status == MUSE_LINK_REQ_TOO_LARGE) fail(TOO_LONG);
     else if (status <= 0 || status == 200) fail("LOST CONNECTION TO MUSE");
     else {
         char why[EV_TEXT];
@@ -759,6 +783,7 @@ void muse_hatch_start(void)
 
 void muse_hatch_status(muse_hatch_status_t *out)
 {
+    out->vm_id[0] = '\0';   /* Home Link picks the VM */
     if (!muse_link_hatch_linked()) {
         out->state = MUSE_HATCH_NOT_SET;
         strlcpy(out->detail, "Pair in the Muse app", sizeof(out->detail));
@@ -810,14 +835,19 @@ void muse_hatch_turn_begin(void)
     end_turn();
     xQueueReset(s_events);
     memset(&s_turn, 0, sizeof(s_turn));
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    s_turn.review = muse_review_turn();
+#endif
     s_turn.stage = malloc(STAGE_BYTES);
     s_turn.chunk = malloc(CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL));
     if (!s_turn.stage || !s_turn.chunk) {
         fail("OUT OF MEMORY");
         return;
     }
-    if (!request(RX_NOTE, "POST", "/chat/stream", true, false)
-        || !muse_link_req_send(s_stream[RX_NOTE], MUSE_HATCH_NOTE_HEAD, sizeof(MUSE_HATCH_NOTE_HEAD) - 1, false, SEND_WAIT_MS)) {
+    char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
+    size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
+    if (!head_len || !request(RX_NOTE, "POST", "/chat/stream", true, false)
+        || !muse_link_req_send(s_stream[RX_NOTE], head, head_len, false, SEND_WAIT_MS)) {
         fail("CAN'T REACH MUSE");
         return;
     }
@@ -874,6 +904,11 @@ void muse_hatch_turn_cancel(void)
     xQueueReset(s_events);
 }
 
+bool muse_hatch_incoming(void)
+{
+    return false;   /* replies come on the turn's own session */
+}
+
 muse_hatch_ev_t muse_hatch_turn_event(char *text, size_t cap)
 {
     pump();
@@ -894,6 +929,13 @@ bool muse_hatch_turn_caption(size_t played, char *out, size_t cap)
     }
     size_t at = read_at(esp_timer_get_time());
     return muse_hatch_caption_at(s_turn.text, at < len ? at : len - 1, out, cap);
+}
+
+float muse_turn_progress(size_t played, int *message)
+{
+    (void)played;
+    if (message) *message = -1;
+    return 0;
 }
 
 size_t muse_hatch_turn_read(int16_t *pcm, size_t frames, int wait_ms)

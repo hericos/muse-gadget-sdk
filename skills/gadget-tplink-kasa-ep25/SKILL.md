@@ -17,14 +17,14 @@ Use this skill when fresh discovery identifies a compatible Kasa EP25 and the us
 
 ## Prerequisites
 
-Follow the shared HomeLink networking and safety rules in `home_link.md`.
+Read and follow the Home Link networking and safety rules in `~/docs/devices/home_link.md`.
 
 - Provide the device's approved TP-Link local-authentication credentials or supported stored credential hash through secure storage. These authenticate locally; no cloud-control login is part of the runtime flow.
 - Know what load is attached. If credentials or the protocol configuration are missing, request setup instead of guessing or resetting.
 
 ## Workflow
 
-1. Configure python-kasa for the known SMART device/transport and exact discovered endpoint; use HomeLink network routing instead of the library's broadcast discovery.
+1. Configure python-kasa for the known SMART device/transport and exact discovered endpoint; use Home Link network routing instead of the library's broadcast discovery.
 2. Authenticate and update device state. Read supported features before invoking a capability; keep raw feature dumps private because they can include setup codes.
 3. Use `turn_on`/`turn_off` for requested relay changes. LED and auto-off features are separate operations; change them only when explicitly requested and exposed by this device.
 4. Read the energy module/features for actual power and totals, preserving their reported units. Availability differs across firmware.

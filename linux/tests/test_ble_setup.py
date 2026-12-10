@@ -25,7 +25,24 @@ from musegadget.ble_setup import ProvisionFailed, SetupController
 from musegadget.identity import Identity
 from musegadget.pairing import PairingState
 
-from test_pairing import APP, Mobile, client_finished_record, hello, make_device
+import test_pairing
+from test_pairing import Mobile
+
+# A new pairing offers gadget-000001, so the transcript the app checks carries
+# it: the gadget vector.
+APP = test_pairing.APP_GADGET
+
+
+def hello(**overrides) -> dict:
+    return test_pairing.hello(APP, **overrides)
+
+
+def client_finished_record() -> dict:
+    return test_pairing.client_finished_record(APP)
+
+
+def make_device():
+    return test_pairing.make_device(APP)
 
 
 class FakeTransport:
@@ -125,8 +142,9 @@ PROVISION = {
     "refresh_token": "device-refresh",
     "token_type": "device",
     "username": "someone",
-    "api_url": "https://legacy-api.example",
-    "api_url_v2": "https://api.example",
+    "api_url": "https://hatch-api.meta.ai",
+    "api_url_v2": "https://api.muse.ai",
+    "noise_host": "hatch.metaaivm.com",
 }
 
 
@@ -169,8 +187,8 @@ def test_full_setup_flow():
     saved = h.saved[0]
     assert (saved.access_token, saved.refresh_token, saved.username) == (
         "device-access", "device-refresh", "someone")
-    assert (saved.api_url, saved.api_url_v2) == (
-        "https://legacy-api.example", "https://api.example")
+    assert (saved.api_url, saved.api_url_v2, saved.noise_host) == (
+        "https://hatch-api.meta.ai", "https://api.muse.ai", "hatch.metaaivm.com")
     assert h.pairing.state is PairingState.PROVISIONING
 
 
@@ -243,6 +261,29 @@ def test_provision_requires_device_tokens(change):
     assert h.pairing.state is PairingState.READY
 
 
+@pytest.mark.parametrize(
+    "value, kept",
+    [
+        ("4e024627-69ec-4c83-a7fa-9ff8b8d73c61", "4e024627-69ec-4c83-a7fa-9ff8b8d73c61"),
+        ("x" * 64, "x" * 64),
+        (None, ""),
+        ("", ""),
+        ("vm one", ""),
+        ("x" * 65, ""),
+        (42, ""),
+    ],
+)
+def test_provision_passes_on_the_vm_the_app_named(value, kept):
+    # preferred_vm_id is the VM the Muse app was connected to during setup. It
+    # is only a hint: a value that isn't a VM id is dropped, never refused.
+    h = Harness()
+    h.pair()
+    command = dict(PROVISION) if value is None else {**PROVISION, "preferred_vm_id": value}
+    h.send_encrypted(command)
+    h.wait_for_status("auth_ok")
+    assert h.saved[0].preferred_vm_id == kept
+
+
 def test_offline_device_reports_wifi_failure_and_can_retry():
     h = Harness(online=False)
     h.pair()
@@ -292,3 +333,23 @@ def test_writes_are_reassembled_before_dispatch():
     finally:
         h.controller.stop()
     assert h.transport.messages[0]["type"] == "pairing_ready"
+
+
+def test_provision_refusal_without_session_keys_does_not_deadlock():
+    # The session can expire between the dispatcher's confirmed check and
+    # mark_provisioning(). The refusal then goes out without keys, and that
+    # path of send_status() takes the state lock itself.
+    h = Harness()
+    h.pair()
+    sealed = h.mobile.seal(PROVISION)
+
+    def expire_then_refuse() -> int:
+        h.pairing.reset()
+        return 0
+
+    h.pairing.mark_provisioning = expire_then_refuse
+    worker = threading.Thread(target=h.send, args=(sealed,), daemon=True)
+    worker.start()
+    worker.join(2.0)
+    assert not worker.is_alive(), "provision refusal deadlocked on the state lock"
+    assert h.pairing.encrypt_status("probe") is None
